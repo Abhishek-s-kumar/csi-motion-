@@ -4,18 +4,12 @@
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
-#include <JBImprov.h>
-#include <JBImprovBLE.h>   // FIX: Required for JBImprovBLE
+#include "arduino_secrets.h"
 
 #define SCREEN_WIDTH 128
 #define SCREEN_HEIGHT 64
-#define BOOT_BTN_PIN 0
-
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
 WiFiUDP udp;
-
-JBImprov improv;
-JBImprovBLE improvBLE;   // BLE transport now properly declared
 
 // Rolling window for amplitude variance
 const int WINDOW_SIZE = 50;
@@ -26,18 +20,10 @@ bool historyFilled = false;
 volatile float currentVar = 0.0f;
 volatile uint32_t csiPackets = 0;
 
-bool csiStarted = false;
-bool calibrated = false;
-unsigned long calStart = 0;
-float baseline = 0.0f;
-int calCount = 0;
-bool motion = false;
-unsigned long lastUdp = 0;
-
 void csiCallback(void *ctx, wifi_csi_info_t *info) {
   if (!info || !info->buf || info->len < 4) return;
 
-  const int n = info->len / 2;
+  const int n = info->len / 2; // number of complex subcarriers
   float sum = 0.0f;
   float sumSq = 0.0f;
 
@@ -52,10 +38,12 @@ void csiCallback(void *ctx, wifi_csi_info_t *info) {
   float mean = sum / n;
   float var = (sumSq / n) - (mean * mean);
 
+  // Update rolling window
   ampHistory[historyIndex] = var;
   historyIndex = (historyIndex + 1) % WINDOW_SIZE;
   if (historyIndex == 0) historyFilled = true;
 
+  // Compute rolling variance
   float rollingSum = 0.0f, rollingSumSq = 0.0f;
   int count = historyFilled ? WINDOW_SIZE : historyIndex;
   for (int i = 0; i < count; i++) {
@@ -67,6 +55,14 @@ void csiCallback(void *ctx, wifi_csi_info_t *info) {
 
   csiPackets++;
 }
+
+bool csiStarted = false;
+bool calibrated = false;
+unsigned long calStart = 0;
+float baseline = 0.0f;
+int calCount = 0;
+bool motion = false;
+unsigned long lastUdp = 0;
 
 void startCSI() {
   wifi_csi_config_t cfg = {};
@@ -88,9 +84,8 @@ void startCSI() {
 
 void setup() {
   Serial.begin(115200);
-  pinMode(BOOT_BTN_PIN, INPUT_PULLUP);
-
   Wire.begin(17, 18);
+
   if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
     Serial.println("SSD1306 init failed");
     for (;;);
@@ -100,56 +95,28 @@ void setup() {
   display.setTextColor(SSD1306_WHITE);
   display.setTextSize(1);
   display.setCursor(0, 0);
-  display.println("Starting...");
+  display.println("Connecting WiFi...");
   display.display();
 
-  // Hold BOOT at power-up to clear saved Wi-Fi credentials
-  if (digitalRead(BOOT_BTN_PIN) == LOW) {
-    delay(100);
-    if (digitalRead(BOOT_BTN_PIN) == LOW) {
-      Serial.println("BOOT held at startup: clearing Wi-Fi credentials");
-      WiFi.disconnect(true, true);
-      delay(200);
-    }
-  }
-
-  // Initialize Improv BLE
-  improv.setFirmware("CSI-Motion", "1.0.0");
-  improv.setDeviceName("CSI-Prov");
-  improv.addTransport(improvBLE);
-  improv.begin();   // Required to start the Improv service
-
-  // Reconnect with stored credentials; if none, BLE provisioning starts
   WiFi.mode(WIFI_STA);
-  WiFi.begin();
+  WiFi.begin(SECRET_SSID, SECRET_PASSWORD);
 
-  display.clearDisplay();
-  display.setCursor(0, 0);
-  display.println("Waiting for WiFi...");
-  display.println("BLE name: CSI-Prov");
-  display.display();
-
-  // Wait for Wi-Fi connection while keeping BLE responsive
   while (WiFi.status() != WL_CONNECTED) {
-    improv.loop();
-    delay(50);
+    delay(500);
     Serial.print(".");
   }
 
   Serial.println("\nWiFi connected");
-  Serial.print("IP: ");
-  Serial.println(WiFi.localIP());
 
+  // CRITICAL: Disable modem sleep and enable promiscuous mode
   esp_wifi_set_ps(WIFI_PS_NONE);
   esp_wifi_set_promiscuous(true);
+
   startCSI();
 }
 
 void loop() {
-  // Handle Improv BLE provisioning
-  improv.loop();
-
-  // Generate traffic for CSI
+  // Generate high-rate traffic (~50 pps)
   if (WiFi.status() == WL_CONNECTED && millis() - lastUdp > 20) {
     lastUdp = millis();
     udp.beginPacket(WiFi.gatewayIP(), 9);
@@ -157,7 +124,7 @@ void loop() {
     udp.endPacket();
   }
 
-  // Calibration
+  // Calibrate over 1000 packets (~10-20 seconds)
   if (csiStarted && !calibrated) {
     if (csiPackets < 1000) {
       baseline += currentVar;
@@ -170,10 +137,10 @@ void loop() {
   }
 
   if (calibrated) {
+    // Adaptive threshold: 1.5x baseline noise
     motion = currentVar > (baseline * 1.5f + 5.0f);
   }
 
-  // OLED display
   display.clearDisplay();
   display.setTextSize(1);
   display.setCursor(0, 0);
